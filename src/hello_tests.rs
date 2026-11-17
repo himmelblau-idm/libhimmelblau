@@ -127,13 +127,16 @@ impl Device {
 
     /// A session key JWE encrypted to the transport key, as returned with a PRT.
     fn session_key_jwe(&mut self) -> String {
+        self.session_key_jwe_with(&JweA256GCMEncipher::new_ephemeral().unwrap())
+    }
+
+    fn session_key_jwe_with(&mut self, session_key: &JweA256GCMEncipher) -> String {
         let transport_key = self
             .tpm
             .msoapxbc_rsa_key_load(&self.machine_key, &identity().transport_key)
             .unwrap();
         let public_key = self.tpm.rs256_public(&transport_key).unwrap();
-        JweA256GCMEncipher::new_ephemeral()
-            .unwrap()
+        session_key
             .encipher_inner(
                 &JweRSAOAEPEncipher::from(public_key),
                 &JweBuilder::from(Vec::new()).build(),
@@ -189,6 +192,25 @@ impl Device {
             .unwrap()
             .refresh_token
             .clone()
+    }
+
+    fn sealed_prt(&mut self, app: &BrokerClientApplication) -> SealedData {
+        let session_key = self.session_key_jwe();
+        self.sealed_prt_with_session_key(app, &session_key)
+    }
+
+    fn sealed_prt_with_session_key(
+        &mut self,
+        app: &BrokerClientApplication,
+        session_key: &str,
+    ) -> SealedData {
+        let response = prt(session_key);
+        let prt: PrimaryRefreshToken =
+            serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let transport_key = app.transport_key(&mut self.tpm, &self.machine_key).unwrap();
+        let cek = self.tpm.rs256_yield_cek(&transport_key);
+        let storage_key = cek.as_ref().unwrap_or(&self.machine_key);
+        app.seal_user_prt(&prt, &mut self.tpm, storage_key).unwrap()
     }
 }
 
@@ -454,6 +476,368 @@ async fn prt_access_token_exchange_loads_each_device_key_once() {
     );
     assert_eq!(counts.get("seal_data").copied().unwrap_or_default(), 1);
     assert_eq!(counts.get("rs256_sign").copied().unwrap_or_default(), 1);
+}
+
+#[cfg(all(feature = "on_behalf_of", feature = "redirect_uri"))]
+#[tokio::test]
+async fn prt_v3_exchange_requests_the_caller_scopes_without_graph_bootstrap() {
+    let mut device = Device::new();
+    let scopes = "499b84ac-1321-427f-aa17-267ca6975798/.default";
+    let client_id = "d735b71b-9eee-4a4f-ad23-421660877ba6";
+    let server = Server::start(vec![
+        nonce("broker-nonce"),
+        json_response(&json!({
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "ext_expires_in": 3600,
+            "access_token": "synthetic-access",
+            "refresh_token": "synthetic-refresh",
+            "scope": scopes
+        })),
+    ])
+    .await;
+    let mut app = device.app(&server.url);
+    let sealed_prt = device.sealed_prt(&app);
+    app.cert_key = None;
+
+    let token = app
+        .exchange_prt_for_access_token(
+            &sealed_prt,
+            vec![scopes],
+            None,
+            Some(client_id),
+            &mut device.tpm,
+            &device.machine_key,
+            Some("http://localhost/"),
+            #[cfg(feature = "pop_support")]
+            None,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(token.access_token.as_deref(), Some("synthetic-access"));
+    assert_eq!(token.scope.as_deref(), Some(scopes));
+    let requests = server.requests();
+    assert_eq!(
+        targets(&requests),
+        ["POST /oauth2/v2.0/token", "POST /oauth2/v2.0/token"]
+    );
+    let prt_form: HashMap<String, String> = serde_urlencoded::from_str(&requests[1].body).unwrap();
+    assert_eq!(
+        prt_form["grant_type"],
+        "urn:ietf:params:oauth:grant-type:jwt-bearer"
+    );
+    assert_eq!(prt_form["prt_protocol_version"], "3.0");
+    assert_eq!(prt_form["client_id"], client_id);
+    assert_eq!(prt_form["redirect_uri"], "http://localhost/");
+    assert!(!prt_form.contains_key("windows_api_version"));
+    let header: Value = serde_json::from_slice(
+        &URL_SAFE_NO_PAD
+            .decode(prt_form["request"].split('.').next().unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(header["alg"], "HS256");
+    assert_eq!(header["kid"], "session");
+    assert_eq!(
+        STANDARD
+            .decode(header["ctx"].as_str().unwrap())
+            .unwrap()
+            .len(),
+        24
+    );
+    let payload = jwt_payload(&prt_form["request"]);
+    assert_eq!(payload["request_nonce"], "broker-nonce");
+    assert_eq!(payload["refresh_token"], "synthetic-prt-refresh");
+    assert_eq!(payload["client_id"], client_id);
+    assert_eq!(payload["redirect_uri"], "http://localhost/");
+    assert_eq!(
+        payload["scope"],
+        format!("openid profile offline_access {scopes}")
+    );
+    assert_eq!(payload["iss"], BROKER_APP_ID);
+    assert_eq!(payload["aud"], format!("{}/oauth2/v2.0/token", server.url));
+    assert_eq!(payload["nbf"], payload["iat"]);
+    assert_eq!(
+        payload["exp"].as_u64().unwrap() - payload["iat"].as_u64().unwrap(),
+        300
+    );
+    assert!(payload.get("resource").is_none());
+    assert!(!prt_form.contains_key("token_type"));
+    assert!(!prt_form.contains_key("req_cnf"));
+}
+
+#[tokio::test]
+async fn prt_resource_exchange_preserves_authorization_code_resource_selection() {
+    for resource in ["https://graph.microsoft.com", "https://api.example.test"] {
+        let mut device = Device::new();
+        let server = Server::start(vec![
+            nonce("broker-nonce"),
+            authorization_code(),
+            json_response(&json!({
+                "token_type": "Bearer",
+                "expires_in": 3600,
+                "ext_expires_in": 3600,
+                "access_token": "synthetic-resource-access",
+                "refresh_token": "synthetic-resource-refresh"
+            })),
+        ])
+        .await;
+        let app = device.app(&server.url);
+        let sealed_prt = device.sealed_prt(&app);
+        let token = app
+            .exchange_prt_for_access_token(
+                &sealed_prt,
+                vec![],
+                Some(resource.to_string()),
+                #[cfg(feature = "on_behalf_of")]
+                None,
+                &mut device.tpm,
+                &device.machine_key,
+                #[cfg(feature = "redirect_uri")]
+                None,
+                #[cfg(feature = "pop_support")]
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            token.access_token.as_deref(),
+            Some("synthetic-resource-access")
+        );
+        let requests = server.requests();
+        assert_eq!(
+            targets(&requests),
+            [
+                "POST /oauth2/token",
+                "GET /oauth2/authorize",
+                "POST /oauth2/token"
+            ]
+        );
+        let authorize_url = Url::parse(&server.url)
+            .unwrap()
+            .join(requests[1].target.strip_prefix("GET ").unwrap())
+            .unwrap();
+        let params: HashMap<String, String> = authorize_url.query_pairs().into_owned().collect();
+        assert_eq!(params["resource"], resource);
+        let form: HashMap<String, String> = serde_urlencoded::from_str(&requests[2].body).unwrap();
+        assert_eq!(form["grant_type"], "authorization_code");
+        assert_eq!(form["code"], "synthetic-code");
+        assert_eq!(form["resource"], resource);
+        assert!(!form.contains_key("scope"));
+        assert!(!form.contains_key("token_type"));
+        assert!(!form.contains_key("req_cnf"));
+    }
+}
+
+#[cfg(feature = "pop_support")]
+#[tokio::test]
+async fn prt_pop_exchange_preserves_the_pop_parameters() {
+    for (scopes, resource, token_endpoint) in [
+        (
+            vec!["ms-device-service://example/.default"],
+            None,
+            "POST /oauth2/v2.0/token",
+        ),
+        (vec![], None, "POST /oauth2/token"),
+        (
+            vec![],
+            Some("https://api.example.test"),
+            "POST /oauth2/token",
+        ),
+    ] {
+        let mut device = Device::new();
+        let server = Server::start(vec![
+            nonce("broker-nonce"),
+            access_token(),
+            json_response(&json!({
+                "token_type": "pop",
+                "expires_in": 3600,
+                "ext_expires_in": 3600,
+                "access_token": "synthetic-pop-access",
+                "refresh_token": "synthetic-refresh"
+            })),
+        ])
+        .await;
+        let app = device.app(&server.url);
+        let sealed_prt = device.sealed_prt(&app);
+        let req_cnf = URL_SAFE_NO_PAD.encode(br#"{"kid":"synthetic-key"}"#);
+        let token = app
+            .exchange_prt_for_access_token(
+                &sealed_prt,
+                scopes,
+                resource.map(str::to_string),
+                #[cfg(feature = "on_behalf_of")]
+                None,
+                &mut device.tpm,
+                &device.machine_key,
+                #[cfg(feature = "redirect_uri")]
+                None,
+                Some(&req_cnf),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(token.token_type, "pop");
+        let requests = server.requests();
+        assert_eq!(
+            targets(&requests),
+            ["POST /oauth2/token", "POST /oauth2/token", token_endpoint]
+        );
+        let prt_form: HashMap<String, String> =
+            serde_urlencoded::from_str(&requests[1].body).unwrap();
+        assert_eq!(
+            jwt_payload(&prt_form["request"])["scope"],
+            "openid profile offline_access"
+        );
+        let form: HashMap<String, String> = serde_urlencoded::from_str(&requests[2].body).unwrap();
+        assert_eq!(form["token_type"], "pop");
+        assert_eq!(form["req_cnf"], req_cnf);
+        assert_eq!(form.get("resource").map(String::as_str), resource);
+        assert!(!form.contains_key("redirect_uri"));
+    }
+}
+
+#[tokio::test]
+async fn prt_v3_exchange_preserves_nonce_and_token_errors() {
+    for fail_nonce in [true, false] {
+        let mut device = Device::new();
+        let mut responses = Vec::new();
+        if !fail_nonce {
+            responses.push(nonce("broker-nonce"));
+        }
+        responses.push(error_response());
+        let server = Server::start(responses).await;
+        let app = device.app(&server.url);
+        let sealed_prt = device.sealed_prt(&app);
+        let result = app
+            .exchange_prt_for_access_token(
+                &sealed_prt,
+                vec!["User.Read"],
+                None,
+                #[cfg(feature = "on_behalf_of")]
+                None,
+                &mut device.tpm,
+                &device.machine_key,
+                #[cfg(feature = "redirect_uri")]
+                None,
+                #[cfg(feature = "pop_support")]
+                None,
+            )
+            .await;
+
+        assert!(
+            matches!(&result, Err(MsalError::AcquireTokenFailed(_))),
+            "expected the original token endpoint error"
+        );
+        if let Err(MsalError::AcquireTokenFailed(error)) = result {
+            assert_eq!(error.error, "invalid_request");
+            assert_eq!(error.error_description, "synthetic failure");
+            assert_eq!(error.error_codes, [90014]);
+        }
+        assert_eq!(server.requests().len(), if fail_nonce { 1 } else { 2 });
+    }
+}
+
+#[tokio::test]
+async fn prt_v3_exchange_authenticates_context_derived_gcm_responses() {
+    for tamper_tag in [false, true] {
+        let mut device = Device::new();
+        let session_key = [0x42u8; 32];
+        let wrapped_key = device.session_key_jwe_with(&JweA256GCMEncipher::from(
+            aes256::key_from_slice(&session_key).unwrap(),
+        ));
+        let context = [0x19u8; 24];
+        let derived_key = crypto_glue::nist_sp800_108_kdf_hmac_sha256::derive_key_aes256(
+            &session_key,
+            b"AzureAD-SecureConversation",
+            &context,
+        )
+        .unwrap();
+        let header = URL_SAFE_NO_PAD.encode(
+            json!({"alg": "dir", "enc": "A256GCM", "ctx": STANDARD.encode(context)}).to_string(),
+        );
+        let iv = [0x24u8; 12];
+        let mut tag = [0u8; 16];
+        let plaintext = json!({
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "ext_expires_in": 3600,
+            "access_token": "synthetic-v3-access",
+            "refresh_token": ""
+        })
+        .to_string();
+        let ciphertext = openssl::symm::encrypt_aead(
+            openssl::symm::Cipher::aes_256_gcm(),
+            &derived_key,
+            Some(&iv),
+            header.as_bytes(),
+            plaintext.as_bytes(),
+            &mut tag,
+        )
+        .unwrap();
+        if tamper_tag {
+            tag[0] ^= 1;
+        }
+        let response = format!(
+            "200 OK\r\nContent-Type: application/jwt\r\n\r\n{header}..{}.{}.{}",
+            URL_SAFE_NO_PAD.encode(iv),
+            URL_SAFE_NO_PAD.encode(ciphertext),
+            URL_SAFE_NO_PAD.encode(tag),
+        );
+        let server = Server::start(vec![nonce("broker-nonce"), response]).await;
+        let app = device.app(&server.url);
+        let sealed_prt = device.sealed_prt_with_session_key(&app, &wrapped_key);
+        let result = app
+            .exchange_prt_for_access_token(
+                &sealed_prt,
+                vec!["https://graph.microsoft.com/.default"],
+                None,
+                #[cfg(feature = "on_behalf_of")]
+                None,
+                &mut device.tpm,
+                &device.machine_key,
+                #[cfg(feature = "redirect_uri")]
+                None,
+                #[cfg(feature = "pop_support")]
+                None,
+            )
+            .await;
+
+        if tamper_tag {
+            assert!(matches!(result, Err(MsalError::CryptoFail(_))));
+        } else {
+            let token = result.unwrap();
+            assert_eq!(token.access_token.as_deref(), Some("synthetic-v3-access"));
+        }
+        let requests = server.requests();
+        assert_eq!(
+            targets(&requests),
+            ["POST /oauth2/v2.0/token", "POST /oauth2/v2.0/token"]
+        );
+        let form: HashMap<String, String> = serde_urlencoded::from_str(&requests[1].body).unwrap();
+        let (input, signature) = form["request"].rsplit_once('.').unwrap();
+        let request_header: Value = serde_json::from_slice(
+            &URL_SAFE_NO_PAD
+                .decode(input.split('.').next().unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        let request_context = STANDARD
+            .decode(request_header["ctx"].as_str().unwrap())
+            .unwrap();
+        let signing_key = crypto_glue::nist_sp800_108_kdf_hmac_sha256::derive_key_aes256(
+            &session_key,
+            b"AzureAD-SecureConversation",
+            &request_context,
+        )
+        .unwrap();
+        assert_eq!(
+            URL_SAFE_NO_PAD.decode(signature).unwrap(),
+            BrokerClientApplication::hmac_sha256(&signing_key, input.as_bytes()).unwrap()
+        );
+    }
 }
 
 #[test]
