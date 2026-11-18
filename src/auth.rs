@@ -68,7 +68,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 #[cfg(feature = "broker")]
 use compact_jwt::{
-    compact::{JwaAlg, JweCompact},
+    compact::{JwaAlg, JweAlg, JweCompact, JweEnc},
     crypto::{JwsTpmRs256Signer, MsOapxbcSessionKey},
     jwe::Jwe,
     jws::{Jws, JwsBuilder},
@@ -1356,6 +1356,22 @@ impl ExchangePRTForATPayload {
 }
 
 #[cfg(feature = "broker")]
+#[derive(Serialize, Zeroize, ZeroizeOnDrop)]
+struct PrtV3TokenPayload {
+    scope: String,
+    request_nonce: String,
+    refresh_token: String,
+    iss: String,
+    grant_type: String,
+    client_id: String,
+    redirect_uri: String,
+    aud: String,
+    iat: u64,
+    nbf: u64,
+    exp: u64,
+}
+
+#[cfg(feature = "broker")]
 #[derive(Serialize, Clone, Default, Zeroize, ZeroizeOnDrop)]
 struct RefreshTokenCredentialPayload {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1989,6 +2005,68 @@ impl SessionKey {
         session_key
             .decipher_prt_v2(tpm, storage_key, jwe)
             .map_err(|e| MsalError::CryptoFail(format!("Failed to decipher Jwe: {}", e)))
+    }
+
+    fn decipher_prt_v3(
+        &self,
+        tpm: &mut BoxedDynTpm,
+        transport_key: &MsOapxbcRsaKey,
+        storage_key: &StorageKey,
+        jwe: &JweCompact,
+    ) -> Result<Jwe, MsalError> {
+        if jwe.get_alg_enc() != (JweAlg::DIRECT, JweEnc::A256GCM) {
+            return Err(MsalError::CryptoFail(
+                "PRT protocol v3 requires a dir/A256GCM response".to_string(),
+            ));
+        }
+        let context =
+            jwe.header().ctx.as_deref().ok_or_else(|| {
+                MsalError::Missing("PRT protocol v3 response context".to_string())
+            })?;
+        let context = STANDARD.decode(context).map_err(|e| {
+            MsalError::InvalidBase64(format!("Invalid PRT response context: {}", e))
+        })?;
+        let derived_key = self.derive_key(tpm, transport_key, storage_key, &context)?;
+        let sealed_session_key = tpm
+            .seal_data(storage_key, derived_key)
+            .map_err(|e| MsalError::TPMFail(format!("Failed sealing PRT response key: {:?}", e)))?;
+
+        // v3 authenticates AES-GCM with the context-derived key, not v2's CBC decoder.
+        MsOapxbcSessionKey::A256GCM { sealed_session_key }
+            .decipher(tpm, storage_key, jwe)
+            .map_err(|e| {
+                MsalError::CryptoFail(format!("Failed to decipher PRT v3 response: {}", e))
+            })
+    }
+
+    fn derive_key(
+        &self,
+        tpm: &mut BoxedDynTpm,
+        transport_key: &MsOapxbcRsaKey,
+        storage_key: &StorageKey,
+        context: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, MsalError> {
+        let maybe_transport_storage_key = tpm.rs256_yield_cek(transport_key);
+        let storage_key = maybe_transport_storage_key.as_ref().unwrap_or(storage_key);
+        let session_key = MsOapxbcSessionKey::complete_tpm_rsa_oaep_key_agreement(
+            tpm,
+            storage_key,
+            transport_key,
+            &self.session_key_jwe,
+        )
+        .map_err(|e| MsalError::CryptoFail(format!("Unable to decipher session_key_jwe: {}", e)))?;
+        let MsOapxbcSessionKey::A256GCM { sealed_session_key } = session_key;
+        let session_key = tpm
+            .unseal_data(storage_key, &sealed_session_key)
+            .map_err(|e| {
+                MsalError::TPMFail(format!("Failed unsealing PRT session key: {:?}", e))
+            })?;
+        crypto_glue::nist_sp800_108_kdf_hmac_sha256::derive_key_aes256(
+            &session_key,
+            b"AzureAD-SecureConversation",
+            context,
+        )
+        .ok_or_else(|| MsalError::CryptoFail("Failed deriving PRT session key".to_string()))
     }
 
     #[allow(dead_code)]
@@ -6551,7 +6629,7 @@ impl BrokerClientApplication {
         let resp = self
             .client()
             .post(token_endpoint)
-            .body("grant_type=srv_challenge")
+            .form(&[("grant_type", "srv_challenge")])
             .send()
             .await
             .map_err(|e| MsalError::request_failed(&e))?;
@@ -7373,6 +7451,10 @@ impl BrokerClientApplication {
 
     /// Given the primary refresh token, this method requests an access token.
     ///
+    /// Scoped bearer requests use PRT protocol v3 with the target scopes in the
+    /// signed request. PoP retains its two-step exchange, while v1 resource
+    /// requests retain authorization-code handling.
+    ///
     /// # Arguments
     ///
     /// * `sealed_prt` -  An encrypted primary refresh token that was
@@ -7408,7 +7490,7 @@ impl BrokerClientApplication {
         #[cfg(feature = "pop_support")] req_cnf: Option<&str>,
     ) -> Result<UserToken, MsalError> {
         #[cfg(not(feature = "pop_support"))]
-        let _req_cnf: Option<&str> = None;
+        let req_cnf: Option<&str> = None;
 
         let v2_endpoint = !scope.is_empty();
         if !scope.is_empty() && request_resource.is_some() {
@@ -7426,8 +7508,22 @@ impl BrokerClientApplication {
 
         let prt = self.unseal_user_prt(sealed_prt, tpm, prt_storage_key)?;
         let session_key = prt.session_key()?;
-        let mut token = self
-            .exchange_prt_for_access_token_internal(
+        let mut token = if v2_endpoint && req_cnf.is_none() {
+            self.exchange_prt_for_access_token_v3(
+                &prt,
+                scope,
+                tpm,
+                storage_key,
+                &transport_key,
+                &session_key,
+                #[cfg(feature = "on_behalf_of")]
+                on_behalf_of_client_id,
+                #[cfg(feature = "redirect_uri")]
+                redirect_uri,
+            )
+            .await?
+        } else {
+            self.exchange_prt_for_access_token_internal(
                 &prt,
                 scope,
                 v2_endpoint,
@@ -7445,7 +7541,8 @@ impl BrokerClientApplication {
                 req_cnf,
                 false,
             )
-            .await?;
+            .await?
+        };
         token.client_info = prt.client_info.clone();
         Ok(token)
     }
@@ -7627,6 +7724,158 @@ impl BrokerClientApplication {
         Ok(token)
     }
 
+    fn token_client_and_redirect_uri(
+        &self,
+        v2_endpoint: bool,
+        request_resource: Option<&str>,
+        #[cfg(feature = "on_behalf_of")] on_behalf_of_client_id: Option<&str>,
+        #[cfg(feature = "redirect_uri")] redirect_uri_override: Option<&str>,
+    ) -> (String, String) {
+        #[cfg(not(feature = "on_behalf_of"))]
+        let on_behalf_of_client_id: Option<&str> = None;
+        #[cfg(not(feature = "redirect_uri"))]
+        let redirect_uri_override: Option<&str> = None;
+
+        if let Some(uri) = redirect_uri_override {
+            let cid = if v2_endpoint {
+                if let Some(obo) = on_behalf_of_client_id {
+                    obo.to_string()
+                } else if let Some(obo) = &self.on_behalf_of_client_id {
+                    obo.clone()
+                } else {
+                    LINUX_BROKER_APP_ID.to_string()
+                }
+            } else {
+                self.app.client_id().to_string()
+            };
+            (cid, uri.to_string())
+        } else if v2_endpoint {
+            if let Some(obo) = on_behalf_of_client_id {
+                (
+                    obo.to_string(),
+                    self.app.get_auth_redirect_uri(Some(obo), request_resource),
+                )
+            } else if let Some(obo) = &self.on_behalf_of_client_id {
+                (obo.clone(), HIMMELBLAU_REDIRECT_URI.to_string())
+            } else {
+                (
+                    LINUX_BROKER_APP_ID.to_string(),
+                    self.app
+                        .get_auth_redirect_uri(Some(LINUX_BROKER_APP_ID), request_resource),
+                )
+            }
+        } else {
+            (
+                self.app.client_id().to_string(),
+                self.app.get_auth_redirect_uri(None, request_resource),
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[tracing::instrument(level = "debug", skip_all)]
+    async fn exchange_prt_for_access_token_v3(
+        &self,
+        prt: &PrimaryRefreshToken,
+        scope: Vec<&str>,
+        tpm: &mut BoxedDynTpm,
+        storage_key: &StorageKey,
+        transport_key: &MsOapxbcRsaKey,
+        session_key: &SessionKey,
+        #[cfg(feature = "on_behalf_of")] on_behalf_of_client_id: Option<&str>,
+        #[cfg(feature = "redirect_uri")] redirect_uri: Option<&str>,
+    ) -> Result<UserToken, MsalError> {
+        let (client_id, redirect_uri) = self.token_client_and_redirect_uri(
+            true,
+            None,
+            #[cfg(feature = "on_behalf_of")]
+            on_behalf_of_client_id,
+            #[cfg(feature = "redirect_uri")]
+            redirect_uri,
+        );
+        let url = format!("{}/oauth2/v2.0/token", self.authority()?);
+        let nonce = self.request_nonce_from_endpoint(&url).await?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|e| MsalError::GeneralFailure(format!("Failed choosing JWT time: {}", e)))?
+            .as_secs();
+        let payload = PrtV3TokenPayload {
+            scope: format!("openid profile offline_access {}", scope.join(" ")),
+            request_nonce: nonce,
+            refresh_token: prt.refresh_token.clone(),
+            iss: BROKER_APP_ID.to_string(),
+            grant_type: "refresh_token".to_string(),
+            client_id: client_id.clone(),
+            redirect_uri: redirect_uri.clone(),
+            aud: url.clone(),
+            iat: now,
+            nbf: now,
+            exp: now + 300,
+        };
+        let mut context = [0u8; 24];
+        rand_bytes(&mut context)
+            .map_err(|e| MsalError::CryptoFail(format!("Failed creating PRT context: {}", e)))?;
+        let derived_key = session_key.derive_key(tpm, transport_key, storage_key, &context)?;
+        let header = json!({
+            "alg": "HS256",
+            "typ": "JWT",
+            "kid": "session",
+            "ctx": STANDARD.encode(context),
+        });
+        let payload_bytes = Zeroizing::new(serde_json::to_vec(&payload).map_err(|e| {
+            MsalError::InvalidJson(format!("Failed serializing PRT v3 request: {}", e))
+        })?);
+        let mut signed_jwt = Zeroizing::new(URL_SAFE_NO_PAD.encode(header.to_string()));
+        signed_jwt.push('.');
+        URL_SAFE_NO_PAD.encode_string(payload_bytes.as_slice(), &mut signed_jwt);
+        let signature = Self::hmac_sha256(&derived_key, signed_jwt.as_bytes())?;
+        signed_jwt.push('.');
+        URL_SAFE_NO_PAD.encode_string(signature, &mut signed_jwt);
+        let params = [
+            ("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"),
+            ("prt_protocol_version", "3.0"),
+            ("request", signed_jwt.as_str()),
+            ("client_id", client_id.as_str()),
+            ("redirect_uri", redirect_uri.as_str()),
+            ("client_info", "1"),
+        ];
+        debug!(
+            "POST PRT v3 token exchange {} for scopes {}",
+            url, payload.scope
+        );
+        let response = self
+            .client()
+            .post(&url)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .form(&params)
+            .send()
+            .await
+            .map_err(|e| MsalError::request_failed(&e))?;
+        if !response.status().is_success() {
+            let error: ErrorResponse = response
+                .json()
+                .await
+                .map_err(|e| MsalError::InvalidJson(format!("{}", e)))?;
+            return Err(MsalError::AcquireTokenFailed(error));
+        }
+
+        let response_text = Zeroizing::new(
+            response
+                .text()
+                .await
+                .map_err(|e| MsalError::request_failed(&e))?,
+        );
+        if response_text.trim_start().starts_with('{') {
+            json_from_str(&response_text).map_err(|e| MsalError::InvalidJson(format!("{}", e)))
+        } else {
+            let jwe = JweCompact::from_str(&response_text)
+                .map_err(|e| MsalError::InvalidParse(format!("Invalid PRT v3 response: {}", e)))?;
+            let decrypted = session_key.decipher_prt_v3(tpm, transport_key, storage_key, &jwe)?;
+            json_from_slice(decrypted.payload())
+                .map_err(|e| MsalError::InvalidJson(format!("{}", e)))
+        }
+    }
+
     /// Exchange a PRT for an access token using a two-step PoP flow:
     /// 1. Use JWT bearer grant with PRT to get a bearer token + refresh_token
     ///    for basic scopes (openid profile offline_access)
@@ -7655,52 +7904,14 @@ impl BrokerClientApplication {
         #[cfg(feature = "redirect_uri")] redirect_uri_override: Option<&str>,
     ) -> Result<UserToken, MsalError> {
         debug!("Exchanging a PRT for an Access Token via JWT bearer (PoP)");
-
-        #[cfg(not(feature = "on_behalf_of"))]
-        let on_behalf_of_client_id: Option<&str> = None;
-        #[cfg(not(feature = "redirect_uri"))]
-        let redirect_uri_override: Option<&str> = None;
-
-        // Resolve client_id and redirect_uri using the same logic as the
-        // authorize -> auth_code flow
-        let (client_id, redirect_uri) = if let Some(uri) = redirect_uri_override {
-            let cid = if v2_endpoint {
-                if let Some(obo) = on_behalf_of_client_id {
-                    obo.to_string()
-                } else if let Some(obo) = &self.on_behalf_of_client_id {
-                    obo.clone()
-                } else {
-                    LINUX_BROKER_APP_ID.to_string()
-                }
-            } else {
-                self.app.client_id().to_string()
-            };
-            (cid, uri.to_string())
-        } else if v2_endpoint {
-            if let Some(obo) = on_behalf_of_client_id {
-                (
-                    obo.to_string(),
-                    self.app
-                        .get_auth_redirect_uri(Some(obo), request_resource.as_deref()),
-                )
-            } else if let Some(obo) = &self.on_behalf_of_client_id {
-                (obo.clone(), HIMMELBLAU_REDIRECT_URI.to_string())
-            } else {
-                (
-                    LINUX_BROKER_APP_ID.to_string(),
-                    self.app.get_auth_redirect_uri(
-                        Some(LINUX_BROKER_APP_ID),
-                        request_resource.as_deref(),
-                    ),
-                )
-            }
-        } else {
-            (
-                self.app.client_id().to_string(),
-                self.app
-                    .get_auth_redirect_uri(None, request_resource.as_deref()),
-            )
-        };
+        let (client_id, redirect_uri) = self.token_client_and_redirect_uri(
+            v2_endpoint,
+            request_resource.as_deref(),
+            #[cfg(feature = "on_behalf_of")]
+            on_behalf_of_client_id,
+            #[cfg(feature = "redirect_uri")]
+            redirect_uri_override,
+        );
 
         let bearer_token = self
             .exchange_prt_for_refresh_token_jwt_bearer(
