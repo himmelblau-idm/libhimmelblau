@@ -34,7 +34,7 @@ password = getpass("Password: ")
 scopes = ["offline_access"]
 
 SELECTED_MFA_METHOD = "TwoWayVoiceMobile"  # Can change to other methods like "PhoneAppOTP", "OneWaySMS", etc. - None for default MFA method
-MFA_METHODS = ["PhoneAppOTP", "PhoneAppNotification", "OneWaySMS", "ConsolidatedTelephony", "TwoWayVoiceMobile", "TwoWayVoiceOffice"]
+MFA_METHODS = ["PhoneAppOTP", "PhoneAppNotification", "OneWaySMS", "ConsolidatedTelephony", "EmailOTP", "TwoWayVoiceMobile", "TwoWayVoiceOffice"]
 
 if SELECTED_MFA_METHOD not in MFA_METHODS:
     raise ValueError(f"{SELECTED_MFA_METHOD} is not in list of recognized MFA methods")
@@ -67,19 +67,23 @@ print(f"Using MFA method {SELECTED_MFA_METHOD} with max {flow.max_poll_attempts}
 if flow.msg:
     print(flow.msg)
 
-for i in range(0, flow.max_poll_attempts):
-    try:
-        # poll for success while waiting for the selected MFA method to be evaluated
-        # The method is now stored in the flow object from initiate_acquire_token_by_mfa_flow
-        user_token = client.acquire_token_by_mfa_flow(username, flow, None, i)
-    except Exception as e:
-        print(e)
-        if "MFAPollContinue" in str(e):
-            sleep(flow.polling_interval/1000)
+if flow.mfa_method == "EmailOTP":
+    code = getpass("Email code: ")
+    user_token = client.acquire_token_by_mfa_flow(username, flow, code, None)
+else:
+    for i in range(0, flow.max_poll_attempts):
+        try:
+            # poll for success while waiting for the selected MFA method to be evaluated
+            # The method is now stored in the flow object from initiate_acquire_token_by_mfa_flow
+            user_token = client.acquire_token_by_mfa_flow(username, flow, None, i)
+        except Exception as e:
+            print(e)
+            if "MFAPollContinue" in str(e):
+                sleep(flow.polling_interval/1000)
+            else:
+                break
         else:
             break
-    else:
-        break
 
 if user_token:
     print(f"Authentication was successful: access_token={user_token.access_token} refresh_token={user_token.refresh_token} tenant={user_token.tenant_id}")

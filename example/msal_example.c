@@ -165,7 +165,8 @@ int main() {
 	}
 	if (strcmp(mfa_method, "PhoneAppOTP") == 0
 	 || strcmp(mfa_method, "OneWaySMS") == 0
-	 || strcmp(mfa_method, "ConsolidatedTelephony") == 0) {
+	 || strcmp(mfa_method, "ConsolidatedTelephony") == 0
+	 || strcmp(mfa_method, "EmailOTP") == 0) {
 		char *otp = getpass("");
 		err = broker_acquire_token_by_mfa_flow(client,
 						       username,

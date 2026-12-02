@@ -226,3 +226,9 @@ maturin build --features "pyapi,on_behalf_of" && uv pip install --force-reinstal
 
 python example/msal_public_example.py
 ```
+
+Email one-time passcodes use the native `EmailOTP` MFA method when advertised
+by Entra. Both default selection and explicit method selection are supported.
+Consumers should prompt for the emailed code and pass it as `auth_data` to
+`acquire_token_by_mfa_flow`, as with SMS/TOTP, rather than polling. The existing
+`MFAInvalidCode` error allows a wrong code to be retried on the same flow.

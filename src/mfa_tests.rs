@@ -134,6 +134,7 @@ fn every_implemented_native_handler_is_selectable() {
         "PhoneAppOTP",
         "OneWaySMS",
         "ConsolidatedTelephony",
+        "EmailOTP",
         "PhoneAppNotification",
         "CompanionAppsNotification",
         "TwoWayVoiceMobile",
@@ -160,7 +161,7 @@ fn unavailable_preferences_keep_the_consumer_error_contract() {
         ("PhoneAppOTP", false),
         ("FidoKey", false),
     ]);
-    for requested in ["Absent", "Certificate", "FidoKey"] {
+    for requested in ["Absent", "Certificate", "FidoKey", "EmailOTP"] {
         let result = select_native_mfa_method(&proofs, Some(requested), true);
         assert!(
             matches!(result, Err(MsalError::GeneralFailure(ref msg)) if msg == &format!(
@@ -180,6 +181,7 @@ fn selected_accessors_preserve_account_defaults_and_serialization() {
         ("PhoneAppOTP", "OneWaySMS"),
         ("PhoneAppOTP", "FidoKey"),
         ("PhoneAppOTP", "AccessPass"),
+        ("OneWaySMS", "EmailOTP"),
     ] {
         let original = flow(&[(default, true), (selected, false)], Some(selected));
         let serialized = serde_json::to_value(&original).unwrap();
@@ -814,4 +816,132 @@ async fn rejected_otp_submission_does_not_switch_methods_or_start_device_auth() 
             .collect::<Vec<_>>(),
         ["POST /login", "POST /begin", "POST /end"]
     );
+}
+
+#[test]
+fn emailotp_selection_and_accessors_preserve_the_selected_method() {
+    for methods in [
+        vec![("EmailOTP", true)],
+        vec![("Certificate", true), ("EmailOTP", false)],
+    ] {
+        let selected = select_native_mfa_method(&proofs(&methods), None, false)
+            .unwrap()
+            .map(|proof| proof.auth_method_id.clone());
+        assert_eq!(selected.as_deref(), Some("EmailOTP"));
+    }
+    let methods = [("OneWaySMS", true), ("EmailOTP", false)];
+    let proofs = proofs(&methods);
+    let selected = select_native_mfa_method(&proofs, Some("EmailOTP"), true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(selected.auth_method_id, "EmailOTP");
+    let original = flow(&methods, Some("EmailOTP"));
+    let restored: MFAAuthContinue =
+        serde_json::from_value(serde_json::to_value(&original).unwrap()).unwrap();
+    assert_eq!(restored.mfa_method(), "EmailOTP");
+    assert_eq!(
+        restored
+            .get_selected_mfa_method_details()
+            .unwrap()
+            .auth_method_id,
+        "EmailOTP"
+    );
+    assert!(restored.mfa_method_details[0].is_default);
+    assert!(!restored.mfa_method_details[1].is_default);
+}
+
+#[tokio::test]
+async fn emailotp_uses_code_submission_retries_and_unchanged_processauth_method() {
+    let cases: &[(&[(&str, bool)], Option<&str>)] = &[
+        (&[("EmailOTP", true)], None),
+        (&[("Certificate", true), ("EmailOTP", false)], None),
+        #[cfg(feature = "mfa_method_selection")]
+        (
+            &[("OneWaySMS", true), ("EmailOTP", false)],
+            Some("EmailOTP"),
+        ),
+    ];
+    for &(methods, requested) in cases {
+        let mut incorrect = auth_response(false);
+        incorrect["Message"] = json!("Incorrect email code");
+        incorrect["Retry"] = json!(true);
+        let mut completed = auth_response(true);
+        completed["Ctx"] = json!("verified-ctx");
+        completed["FlowToken"] = json!("verified-token");
+        let server = Server::start(vec![
+            config_response(methods),
+            json_response(&auth_response(true)),
+            json_response(&incorrect),
+            json_response(&completed),
+            "302 Found\r\nLocation: https://example.test/callback?code=synthetic-email-code\r\n\r\n".into(),
+            json_response(&json!({"token_type":"Bearer","expires_in":3600,"ext_expires_in":3600,
+                "access_token":"synthetic-email-access","refresh_token":"synthetic-email-refresh"})),
+        ]).await;
+        let app = server.client();
+        let mut state = initiate(
+            &app,
+            auth_init(&server),
+            &[AuthOption::NoDAGFallback],
+            requested,
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.mfa_method(), "EmailOTP");
+        assert!(state.dag.is_none());
+        assert!(state.msg.contains("email"));
+        assert!(state.msg.contains("synthetic display"));
+        assert_eq!(
+            server.requests().len(),
+            2,
+            "must wait for code input after BeginAuth"
+        );
+        let invalid = app
+            .acquire_token_by_mfa_flow("user@example.test", Some("wrong-code"), None, &mut state)
+            .await;
+        assert!(
+            matches!(invalid, Err(MsalError::MFAInvalidCode(ref message)) if message == "Incorrect email code")
+        );
+        assert_eq!(
+            (state.ctx.as_str(), state.flow_token.as_str()),
+            ("begin-ctx", "begin-token")
+        );
+        let token = app
+            .acquire_token_by_mfa_flow("user@example.test", Some(" 123456 "), None, &mut state)
+            .await
+            .unwrap();
+        assert_eq!(
+            token.access_token.as_deref(),
+            Some("synthetic-email-access")
+        );
+        let requests = server.requests();
+        assert_eq!(
+            requests
+                .iter()
+                .map(|r| r.target.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "POST /login",
+                "POST /begin",
+                "POST /end",
+                "POST /end",
+                "POST /process",
+                "POST /oauth2/token"
+            ]
+        );
+        let begin: Value = serde_json::from_str(&requests[1].body).unwrap();
+        assert_eq!(begin["AuthMethodId"], "EmailOTP");
+        for (index, code) in [(2, "wrong-code"), (3, "123456")] {
+            let end: Value = serde_json::from_str(&requests[index].body).unwrap();
+            assert_eq!(
+                end,
+                json!({"AdditionalAuthData":code,"AuthMethodId":"EmailOTP",
+                "SessionId":"synthetic-session","FlowToken":"begin-token","Ctx":"begin-ctx","Method":"EndAuth"})
+            );
+        }
+        let process: HashMap<String, String> =
+            serde_urlencoded::from_str(&requests[4].body).unwrap();
+        assert_eq!(process["mfaAuthMethod"], "EmailOTP");
+        assert_eq!(process["request"], "verified-ctx");
+        assert_eq!(process["flowToken"], "verified-token");
+    }
 }

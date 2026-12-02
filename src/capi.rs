@@ -5107,6 +5107,20 @@ mod mfa_method_tests {
     }
 
     #[test]
+    fn c_accessor_returns_emailotp_for_native_code_input() {
+        let mut flow = crate::auth::mfa_tests::flow(
+            &[("Certificate", true), ("EmailOTP", false)],
+            Some("EmailOTP"),
+        );
+        let mut out = std::ptr::null_mut();
+        let error = unsafe { mfa_auth_continue_mfa_method(&mut flow, &mut out) };
+        assert!(error.is_null());
+        assert!(!out.is_null());
+        assert_eq!(unsafe { CStr::from_ptr(out) }.to_str().unwrap(), "EmailOTP");
+        unsafe { string_free(out) };
+    }
+
+    #[test]
     fn selected_method_without_details_returns_empty() {
         let mut flow = crate::auth::mfa_tests::flow(&[("Certificate", true)], Some("PhoneAppOTP"));
         flow.mfa_methods.push("PhoneAppOTP".into());

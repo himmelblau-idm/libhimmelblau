@@ -215,6 +215,7 @@ fn native_mfa_method_is_eligible(method: &str, skip_fido_for_mfa: bool) -> bool 
         "PhoneAppOTP"
         | "OneWaySMS"
         | "ConsolidatedTelephony"
+        | "EmailOTP"
         | "PhoneAppNotification"
         | "CompanionAppsNotification"
         | "TwoWayVoiceMobile"
@@ -4296,6 +4297,8 @@ impl PublicClientApplication {
                                 "Please type in the code displayed on your authenticator app from your device:".to_string(),
                             "ConsolidatedTelephony" | "OneWaySMS" =>
                                 format!("We texted your phone {}. Please enter the code to sign in:", selected_auth_method.display),
+                            "EmailOTP" =>
+                                format!("We emailed a code to {}. Please enter it to sign in:", selected_auth_method.display),
                             "TwoWayVoiceMobile" =>
                                 format!("We're calling your phone {}. Please answer it to continue.", selected_auth_method.display),
                             "TwoWayVoiceAlternateMobile" =>

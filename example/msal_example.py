@@ -25,7 +25,7 @@ sys.stdout.write("%s" % flow.msg)
 sys.stdout.flush()
 
 token = None
-if flow.mfa_method in ["PhoneAppOTP", "OneWaySMS", "ConsolidatedTelephony"]:
+if flow.mfa_method in ["PhoneAppOTP", "OneWaySMS", "ConsolidatedTelephony", "EmailOTP"]:
     otp = getpass("")
     token = client.acquire_token_by_mfa_flow(username, flow, auth_data=otp)
 else:
