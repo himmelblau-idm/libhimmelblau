@@ -4375,6 +4375,8 @@ impl PublicClientApplication {
                                 "Please type in the code displayed on your authenticator app from your device:".to_string(),
                             "ConsolidatedTelephony" | "OneWaySMS" =>
                                 format!("We texted your phone {}. Please enter the code to sign in:", selected_auth_method.display),
+                            "EmailOTP" if selected_auth_method.display.trim().is_empty() =>
+                                "We emailed you a code. Please enter it to sign in:".to_string(),
                             "EmailOTP" =>
                                 format!("We emailed a code to {}. Please enter it to sign in:", selected_auth_method.display),
                             "TwoWayVoiceMobile" =>
@@ -11398,3 +11400,4 @@ pub(crate) mod test_server;
 #[cfg(all(test, feature = "broker"))]
 #[path = "hello_tests.rs"]
 mod hello_tests;
+

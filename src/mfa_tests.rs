@@ -161,6 +161,7 @@ fn unavailable_preferences_keep_the_consumer_error_contract() {
         ("PhoneAppOTP", false),
         ("FidoKey", false),
     ]);
+    assert!(proofs.iter().all(|proof| proof.auth_method_id != "EmailOTP"));
     for requested in ["Absent", "Certificate", "FidoKey", "EmailOTP"] {
         let result = select_native_mfa_method(&proofs, Some(requested), true);
         assert!(
@@ -943,5 +944,25 @@ async fn emailotp_uses_code_submission_retries_and_unchanged_processauth_method(
         assert_eq!(process["mfaAuthMethod"], "EmailOTP");
         assert_eq!(process["request"], "verified-ctx");
         assert_eq!(process["flowToken"], "verified-token");
+    }
+}
+
+
+#[tokio::test]
+async fn emailotp_empty_display_has_a_complete_prompt() {
+    for display in ["", "   "] {
+        let response = config_response(&[("EmailOTP", true)])
+            .replace("synthetic display", display);
+        let server = Server::start(vec![
+            response,
+            json_response(&auth_response(true)),
+        ]).await;
+        let app = server.client();
+        let state = initiate(&app, auth_init(&server), &[AuthOption::NoDAGFallback], None)
+            .await
+            .unwrap();
+        assert_eq!(state.mfa_method(), "EmailOTP");
+        assert_eq!(state.msg, "We emailed you a code. Please enter it to sign in:");
+        assert_eq!(server.requests().len(), 2);
     }
 }

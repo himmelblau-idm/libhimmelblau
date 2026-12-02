@@ -36,7 +36,7 @@ scopes = ["offline_access"]
 SELECTED_MFA_METHOD = "TwoWayVoiceMobile"  # Can change to other methods like "PhoneAppOTP", "OneWaySMS", etc. - None for default MFA method
 MFA_METHODS = ["PhoneAppOTP", "PhoneAppNotification", "OneWaySMS", "ConsolidatedTelephony", "EmailOTP", "TwoWayVoiceMobile", "TwoWayVoiceOffice"]
 
-if SELECTED_MFA_METHOD not in MFA_METHODS:
+if SELECTED_MFA_METHOD is not None and SELECTED_MFA_METHOD not in MFA_METHODS:
     raise ValueError(f"{SELECTED_MFA_METHOD} is not in list of recognized MFA methods")
 
 try:
@@ -68,8 +68,17 @@ if flow.msg:
     print(flow.msg)
 
 if flow.mfa_method == "EmailOTP":
-    code = getpass("Email code: ")
-    user_token = client.acquire_token_by_mfa_flow(username, flow, code, None)
+    for attempt in range(3):
+        code = getpass("Email code: ")
+        try:
+            user_token = client.acquire_token_by_mfa_flow(username, flow, code, None)
+        except Exception as e:
+            # The bindings expose MsalError as a generic Python exception.
+            if not str(e).startswith("MFAInvalidCode("):
+                raise
+            print("Incorrect email code.")
+        else:
+            break
 else:
     for i in range(0, flow.max_poll_attempts):
         try:
@@ -90,3 +99,4 @@ if user_token:
 else:
     print("Authentication failed!")
     exit(1)
+

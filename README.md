@@ -232,3 +232,17 @@ by Entra. Both default selection and explicit method selection are supported.
 Consumers should prompt for the emailed code and pass it as `auth_data` to
 `acquire_token_by_mfa_flow`, as with SMS/TOTP, rather than polling. The existing
 `MFAInvalidCode` error allows a wrong code to be retried on the same flow.
+
+
+When `mfa_method() == "EmailOTP"` (or Python's `flow.mfa_method`), code
+input is required. An absent email proof does not enable EmailOTP; selection
+continues to use the other supported proofs or the existing device authorization
+fallback. Explicitly requesting an absent EmailOTP proof returns the existing
+unavailable-method error.
+
+Release/consumption ordering: do not release this EmailOTP change or update
+Himmelblau's library pin until its consumer dispatch handles EmailOTP as code
+input. The consumer change is tracked in
+[Himmelblau PR #2081](https://github.com/himmelblau-idm/himmelblau/pull/2081)
+and must merge first. Other consumers must likewise handle this method before
+adopting this version.
