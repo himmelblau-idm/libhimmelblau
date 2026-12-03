@@ -914,6 +914,7 @@ impl Graph {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use reqwest::redirect::Policy;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::task::JoinHandle;
@@ -956,8 +957,19 @@ mod tests {
         (graph, server)
     }
 
+    fn fixture_client(policy: Policy, timeout: Duration) -> Client {
+        crate::http::client_builder()
+            .unwrap()
+            .https_only(false)
+            .no_proxy()
+            .redirect(policy)
+            .timeout(timeout)
+            .build()
+            .unwrap()
+    }
+
     async fn mock_graph_at(url: &str) -> Graph {
-        Graph::new(
+        let mut graph = Graph::new(
             "unused.test",
             "example.com",
             Some("https://login.microsoftonline.com"),
@@ -969,7 +981,10 @@ mod tests {
             &[IpVersion::V4],
         )
         .await
-        .unwrap()
+        .unwrap();
+        graph.client = fixture_client(Policy::default(), Duration::from_secs(2));
+        graph.exact_client = fixture_client(Policy::none(), Duration::from_secs(2));
+        graph
     }
 
     fn user_response() -> Value {
@@ -1320,7 +1335,7 @@ mod tests {
     async fn request_user_exact_honors_configured_timeout_without_absence() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let graph = Graph::new(
+        let mut graph = Graph::new(
             "unused.test",
             "example.com",
             Some("https://login.microsoftonline.com"),
@@ -1332,6 +1347,7 @@ mod tests {
         )
         .await
         .unwrap();
+        graph.exact_client = fixture_client(Policy::none(), Duration::from_millis(50));
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut buffer = [0; 1024];
