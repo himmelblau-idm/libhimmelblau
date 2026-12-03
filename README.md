@@ -226,3 +226,15 @@ maturin build --features "pyapi,on_behalf_of" && uv pip install --force-reinstal
 
 python example/msal_public_example.py
 ```
+
+## TLS requirements
+
+HTTPS connections made by the HTTP clients constructed in this repository
+require TLS 1.3 or newer. Servers and TLS-inspecting
+proxies that support only TLS 1.2 or older will fail to connect; upgrade them
+before deploying this change. Certificate verification remains enabled in normal
+builds.
+
+TLS 1.3 is a migration baseline, not a guarantee of post-quantum protection.
+Hybrid post-quantum key exchange additionally requires support in the client's
+TLS backend and the contacted endpoint, and must be verified separately.

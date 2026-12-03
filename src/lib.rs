@@ -31,6 +31,8 @@
 #![allow(clippy::uninlined_format_args)]
 #![doc = include_str!("../README.md")]
 
+mod http;
+
 pub mod error;
 
 pub mod auth;

@@ -438,7 +438,7 @@ pub async fn fetch_intune_portal_versions(
     let url = url.unwrap_or(DEFAULT_URL);
 
     #[allow(unused_mut)]
-    let mut builder = reqwest::Client::builder()
+    let mut builder = crate::http::client_builder()
         .connect_timeout(Duration::from_secs(1))
         .timeout(Duration::from_secs(3))
         .redirect(Policy::none())
@@ -854,7 +854,7 @@ impl IntuneForLinux {
         let (timeout, connect_timeout) = (Duration::from_secs(3), Duration::from_secs(1));
 
         #[allow(unused_mut)]
-        let mut builder = reqwest::Client::builder()
+        let mut builder = crate::http::client_builder()
             .connect_timeout(connect_timeout)
             .timeout(timeout)
             .redirect(Policy::none())

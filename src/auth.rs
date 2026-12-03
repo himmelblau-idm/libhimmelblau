@@ -2188,7 +2188,7 @@ impl ClientApplication {
         let (timeout, connect_timeout) = (Duration::from_secs(3), Duration::from_secs(1));
 
         #[allow(unused_mut)]
-        let mut builder = reqwest::Client::builder()
+        let mut builder = crate::http::client_builder()
             .connect_timeout(connect_timeout)
             .timeout(timeout)
             .redirect(Policy::none())

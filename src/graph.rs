@@ -274,7 +274,7 @@ impl Graph {
 
         let build_client = |redirect_policy| {
             #[allow(unused_mut)]
-            let mut builder = reqwest::Client::builder()
+            let mut builder = crate::http::client_builder()
                 .connect_timeout(connect_timeout)
                 .timeout(timeout)
                 .cookie_store(true)
