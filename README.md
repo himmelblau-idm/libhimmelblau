@@ -230,11 +230,21 @@ python example/msal_public_example.py
 ## TLS requirements
 
 HTTPS connections made by the HTTP clients constructed in this repository
-require TLS 1.3 or newer. Servers and TLS-inspecting
-proxies that support only TLS 1.2 or older will fail to connect; upgrade them
-before deploying this change. Certificate verification remains enabled in normal
-builds.
+require TLS 1.3 and the hybrid post-quantum key exchange group
+`X25519MLKEM768`. There is no fallback to classical-only key exchange or older
+TLS versions. Endpoints, federation servers, and TLS-inspecting proxies that
+cannot negotiate this group will fail to connect and must be upgraded before
+deployment. The application-owned clients are covered separately by
+[Himmelblau #2086](https://github.com/himmelblau-idm/himmelblau/pull/2086).
 
-TLS 1.3 is a migration baseline, not a guarantee of post-quantum protection.
-Hybrid post-quantum key exchange additionally requires support in the client's
-TLS backend and the contacted endpoint, and must be verified separately.
+System certificate and hostname verification remain enabled. Inspecting proxies
+must have a certificate chain trusted by the operating system, including when
+using developer/proxyable builds; proxy settings no longer disable certificate
+verification. For TLS-terminating proxies this policy protects the connection to
+the proxy; the proxy's onward connection needs its own post-quantum policy.
+
+This requirement protects TLS key establishment. It does not require
+post-quantum certificate signatures or replace the RSA keys used inside device
+registration, Hello authentication, or PRT protocols. It does not configure
+external browsers, other applications using the broker, or caller-supplied HTTP
+clients.

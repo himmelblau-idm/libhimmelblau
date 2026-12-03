@@ -2026,6 +2026,8 @@ dependencies = [
  "regex",
  "reqwest",
  "reqwest_cookie_store",
+ "rustls",
+ "rustls-platform-verifier",
  "scraper",
  "semver",
  "serde",

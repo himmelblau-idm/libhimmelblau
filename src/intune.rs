@@ -438,7 +438,7 @@ pub async fn fetch_intune_portal_versions(
     let url = url.unwrap_or(DEFAULT_URL);
 
     #[allow(unused_mut)]
-    let mut builder = crate::http::client_builder()
+    let mut builder = crate::http::client_builder()?
         .connect_timeout(Duration::from_secs(1))
         .timeout(Duration::from_secs(3))
         .redirect(Policy::none())
@@ -451,7 +451,7 @@ pub async fn fetch_intune_portal_versions(
             .or_else(|| std::env::var("ALL_PROXY").ok())
         {
             let proxy = Proxy::https(proxy_var)?;
-            builder = builder.proxy(proxy).danger_accept_invalid_certs(true);
+            builder = builder.proxy(proxy);
         }
     }
 
@@ -855,6 +855,7 @@ impl IntuneForLinux {
 
         #[allow(unused_mut)]
         let mut builder = crate::http::client_builder()
+            .map_err(|e| MsalError::RequestFailed(e.to_string()))?
             .connect_timeout(connect_timeout)
             .timeout(timeout)
             .redirect(Policy::none())
@@ -868,7 +869,7 @@ impl IntuneForLinux {
             {
                 let proxy = Proxy::https(proxy_var)
                     .map_err(|e| MsalError::GeneralFailure(format!("{:?}", e)))?;
-                builder = builder.proxy(proxy).danger_accept_invalid_certs(true);
+                builder = builder.proxy(proxy);
             }
         }
 

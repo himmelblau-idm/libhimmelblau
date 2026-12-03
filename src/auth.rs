@@ -2189,6 +2189,7 @@ impl ClientApplication {
 
         #[allow(unused_mut)]
         let mut builder = crate::http::client_builder()
+            .map_err(|e| MsalError::RequestFailed(e.to_string()))?
             .connect_timeout(connect_timeout)
             .timeout(timeout)
             .redirect(Policy::none())
@@ -2202,7 +2203,7 @@ impl ClientApplication {
             {
                 let proxy = Proxy::https(proxy_var)
                     .map_err(|e| MsalError::GeneralFailure(format!("{:?}", e)))?;
-                builder = builder.proxy(proxy).danger_accept_invalid_certs(true);
+                builder = builder.proxy(proxy);
             }
         }
 
